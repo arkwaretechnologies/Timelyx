@@ -11,3 +11,4 @@ CREATE POLICY "Allow update pay_period_settings" ON pay_period_settings FOR UPDA
 
 
 
+

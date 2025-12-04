@@ -26,6 +26,23 @@ export default function DashboardPage() {
   const [logoutLoading, setLogoutLoading] = useState(false)
   const [activeView, setActiveView] = useState<View>('dashboard')
   const [showProfileModal, setShowProfileModal] = useState(false)
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
+  const [showUserMenu, setShowUserMenu] = useState(false)
+
+  // Close user menu when clicking outside
+  useEffect(() => {
+    const handleClickOutside = (event: MouseEvent) => {
+      const target = event.target as HTMLElement
+      if (!target.closest('.user-menu-container')) {
+        setShowUserMenu(false)
+      }
+    }
+
+    document.addEventListener('mousedown', handleClickOutside)
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside)
+    }
+  }, [])
 
   // Local shift / break tracking (client-side, demo-friendly)
   const [shiftStatus, setShiftStatus] = useState<ShiftStatus>('idle')
@@ -55,6 +72,7 @@ export default function DashboardPage() {
   const [manualEntries, setManualEntries] = useState<Record<string, ManualEntry>>({})
   const [attendanceRecords, setAttendanceRecords] = useState<any[]>([])
   const [loadingRecords, setLoadingRecords] = useState(false)
+  const [savingEntries, setSavingEntries] = useState<Record<string, boolean>>({})
 
   useEffect(() => {
     checkUser()
@@ -71,11 +89,23 @@ export default function DashboardPage() {
         const endFormatted = `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, '0')}-${String(end.getDate()).padStart(2, '0')}`
         loadAttendanceRecords(biWeeklyStart, endFormatted)
       } else {
-        // Load today's records for dashboard view
+        // Load today's records for dashboard view (and yesterday's active sessions)
         loadAttendanceRecords()
       }
     }
   }, [user, activeView, biWeeklyStart])
+
+  // Reload attendance records periodically to catch midnight transitions
+  useEffect(() => {
+    if (!user || activeView !== 'dashboard') return
+
+    // Reload every minute to catch midnight transitions
+    const interval = setInterval(() => {
+      loadAttendanceRecords()
+    }, 60000) // 60 seconds
+
+    return () => clearInterval(interval)
+  }, [user, activeView])
 
   // Load stored bi-weekly anchor (if admin has configured it) and
   // compute the 14-day range that contains today's date.
@@ -194,12 +224,15 @@ export default function DashboardPage() {
         end.setHours(23, 59, 59, 999)
         endDate = end.toISOString()
       } else {
-        const today = new Date()
-        today.setHours(0, 0, 0, 0)
-        startDate = today.toISOString()
+        // Load records from yesterday to tomorrow to catch overnight shifts
+        const yesterday = new Date()
+        yesterday.setDate(yesterday.getDate() - 1)
+        yesterday.setHours(0, 0, 0, 0)
+        startDate = yesterday.toISOString()
         
-        const tomorrow = new Date(today)
+        const tomorrow = new Date()
         tomorrow.setDate(tomorrow.getDate() + 1)
+        tomorrow.setHours(23, 59, 59, 999)
         endDate = tomorrow.toISOString()
       }
 
@@ -214,17 +247,83 @@ export default function DashboardPage() {
       const data = await response.json()
       setAttendanceRecords(data.records || [])
 
+      // Convert attendance records to manual entries format
+      if (data.records && data.records.length > 0) {
+        const entries: Record<string, ManualEntry> = {}
+        
+        data.records.forEach((record: any) => {
+          if (!record.logout_time) return // Skip incomplete records for manual entries
+          
+          const loginDate = new Date(record.login_time)
+          const logoutDate = new Date(record.logout_time)
+          const loginDateKey = loginDate.toISOString().slice(0, 10)
+          const logoutDateKey = logoutDate.toISOString().slice(0, 10)
+          
+          // Use login date as the key
+          const clockIn = loginDate.toTimeString().slice(0, 5)
+          const clockOut = logoutDate.toTimeString().slice(0, 5)
+          
+          const breakMinutes = record.break_minutes || 0
+          const breakHours = Math.floor(breakMinutes / 60)
+          const breakMins = breakMinutes % 60
+          
+          // If record already exists for this date, merge or use the most recent
+          if (!entries[loginDateKey] || new Date(record.login_time) > new Date(entries[loginDateKey].date + 'T' + entries[loginDateKey].clockIn)) {
+            entries[loginDateKey] = {
+              date: loginDateKey,
+              clockIn: clockIn,
+              breakHours: breakHours,
+              breakMinutes: breakMins,
+              clockOut: clockOut,
+              clockOutDate: loginDateKey !== logoutDateKey ? logoutDateKey : undefined,
+              totalMinutes: 0, // Will be computed
+            }
+          }
+        })
+        
+        // Compute totals for all entries
+        Object.keys(entries).forEach((key) => {
+          const total = computeManualTotalMinutes(entries[key])
+          entries[key].totalMinutes = total ?? 0
+        })
+        
+        // Merge with existing manual entries (don't overwrite user's current edits)
+        setManualEntries((prev) => {
+          const merged = { ...prev }
+          Object.keys(entries).forEach((key) => {
+            // Only set if the entry doesn't exist or is empty
+            if (!merged[key] || (!merged[key].clockIn && !merged[key].clockOut)) {
+              merged[key] = entries[key]
+            }
+          })
+          return merged
+        })
+      }
+
       // Update shift display if we have today's records (only if loading today)
       if (!periodStart && data.records && data.records.length > 0) {
         const today = new Date()
+        const todayDateString = today.toDateString()
+        const yesterdayDateString = new Date(today.getTime() - 24 * 60 * 60 * 1000).toDateString()
+        
+        // Include: records from today, OR active sessions from yesterday (for overnight shifts)
         const todayRecords = data.records.filter((r: any) => {
           const recordDate = new Date(r.login_time).toDateString()
-          return recordDate === today.toDateString()
+          // Include if: record is from today, OR it's an active session from yesterday
+          return recordDate === todayDateString || (!r.logout_time && recordDate === yesterdayDateString)
         })
 
-        if (todayRecords.length > 0) {
+        // Also check for any active sessions in the full dataset (in case they're not in todayRecords)
+        const activeSessions = data.records.filter((r: any) => !r.logout_time)
+        const allRelevantRecords = todayRecords.length > 0 
+          ? todayRecords 
+          : activeSessions.length > 0 
+            ? activeSessions 
+            : []
+
+        if (allRelevantRecords.length > 0) {
           // Get the most recent record (active or completed)
-          const latestRecord = todayRecords.sort((a: any, b: any) => 
+          const latestRecord = allRelevantRecords.sort((a: any, b: any) => 
             new Date(b.login_time).getTime() - new Date(a.login_time).getTime()
           )[0]
 
@@ -237,7 +336,7 @@ export default function DashboardPage() {
                 setShiftStatus('ended')
                 
               // Calculate total work time from all completed sessions today (subtract break time)
-              const totalMs = todayRecords
+              const totalMs = allRelevantRecords
                 .filter((r: any) => r.logout_time)
                 .reduce((sum: number, r: any) => {
                   const sessionTime = new Date(r.logout_time).getTime() - new Date(r.login_time).getTime()
@@ -256,7 +355,7 @@ export default function DashboardPage() {
                   setCurrentSegmentStart(null)
                   
                   // Calculate total from completed sessions (excluding current active one, subtract break time)
-                  const completedMs = todayRecords
+                  const completedMs = allRelevantRecords
                     .filter((r: any) => r.logout_time && r.id !== latestRecord.id)
                     .reduce((sum: number, r: any) => {
                       const sessionTime = new Date(r.logout_time).getTime() - new Date(r.login_time).getTime()
@@ -281,7 +380,7 @@ export default function DashboardPage() {
                     setCurrentSegmentStart(startTime)
                     
                     // Calculate total from completed sessions (excluding current active one, subtract break time)
-                    const completedMs = todayRecords
+                    const completedMs = allRelevantRecords
                       .filter((r: any) => r.logout_time && r.id !== latestRecord.id)
                       .reduce((sum: number, r: any) => {
                         const sessionTime = new Date(r.logout_time).getTime() - new Date(r.login_time).getTime()
@@ -293,7 +392,7 @@ export default function DashboardPage() {
                   } else {
                     // User is actively working - update session info but keep status as 'working' or 'onBreak'
                     // Sum completed sessions (excluding current active one, subtract break time)
-                    const completedMs = todayRecords
+                    const completedMs = allRelevantRecords
                       .filter((r: any) => r.logout_time && r.id !== latestRecord.id)
                       .reduce((sum: number, r: any) => {
                         const sessionTime = new Date(r.logout_time).getTime() - new Date(r.login_time).getTime()
@@ -486,6 +585,24 @@ export default function DashboardPage() {
     setLogoutLoading(true)
 
     try {
+      // Check if there are unsaved manual entries
+      const unsavedEntries = Object.values(manualEntries).filter(
+        (entry) => entry.clockIn && entry.clockOut
+      )
+      
+      if (unsavedEntries.length > 0) {
+        const confirmLogout = confirm(
+          `You have ${unsavedEntries.length} unsaved time entry/entries. Do you want to save them before logging out?`
+        )
+        
+        if (confirmLogout) {
+          // Save all entries
+          for (const entry of unsavedEntries) {
+            await saveManualEntryToDatabase(entry)
+          }
+        }
+      }
+
       const response = await fetch('/api/auth/logout', {
         method: 'POST',
       })
@@ -557,6 +674,61 @@ export default function DashboardPage() {
       Number(entry.breakMinutes || 0) + Number(entry.breakHours || 0) * 60
     const total = diffMinutes - (isNaN(breakMinutesNumber) ? 0 : breakMinutesNumber)
     return total > 0 ? total : 0
+  }
+
+  // Save manual entry to database (explicit save)
+  const saveManualEntryToDatabase = async (entry: ManualEntry) => {
+    if (!user || !entry.clockIn || !entry.clockOut) {
+      alert('Please fill in both clock in and clock out times before saving.')
+      return false
+    }
+
+    const dateKey = entry.date
+    setSavingEntries((prev) => ({ ...prev, [dateKey]: true }))
+
+    try {
+      const loginDateTime = `${entry.date}T${entry.clockIn}`
+      const logoutDate = entry.clockOutDate || entry.date
+      const logoutDateTime = `${logoutDate}T${entry.clockOut}`
+      
+      const breakMinutes = (entry.breakHours || 0) * 60 + (entry.breakMinutes || 0)
+
+      const response = await fetch('/api/attendance/records', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          login_time: new Date(loginDateTime).toISOString(),
+          logout_time: new Date(logoutDateTime).toISOString(),
+          break_minutes: breakMinutes,
+        }),
+      })
+
+      if (!response.ok) {
+        const errorData = await response.json()
+        alert(`Failed to save: ${errorData.error || 'Unknown error'}`)
+        setSavingEntries((prev) => ({ ...prev, [dateKey]: false }))
+        return false
+      }
+
+      // Reload attendance records to show the saved entry
+      const [year, month, day] = biWeeklyStart.split('-').map(Number)
+      const start = new Date(year, month - 1, day)
+      const end = new Date(start)
+      end.setDate(start.getDate() + 13)
+      const periodStart = `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, '0')}-${String(start.getDate()).padStart(2, '0')}`
+      const periodEnd = `${end.getFullYear()}-${String(end.getMonth() + 1).padStart(2, '0')}-${String(end.getDate()).padStart(2, '0')}`
+      await loadAttendanceRecords(periodStart, periodEnd)
+
+      setSavingEntries((prev) => ({ ...prev, [dateKey]: false }))
+      return true
+    } catch (err) {
+      console.error('Error saving manual entry:', err)
+      alert('An error occurred while saving. Please try again.')
+      setSavingEntries((prev) => ({ ...prev, [dateKey]: false }))
+      return false
+    }
   }
 
   const handleUpdateManualEntry = (
@@ -695,45 +867,193 @@ export default function DashboardPage() {
   }
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-gray-100 flex relative">
-      {/* Profile icon - fixed in absolute top right corner (like Google) */}
-      <button
-        onClick={() => setShowProfileModal(true)}
-        className="fixed top-4 right-4 z-50 w-12 h-12 rounded-full bg-blue-600 text-white flex items-center justify-center hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition shadow-lg hover:shadow-xl cursor-pointer"
-        title="Profile & Settings"
-        aria-label="Profile & Settings"
-      >
-        {user ? (
-          <span className="text-lg font-semibold">
-            {user.full_name?.charAt(0).toUpperCase() || user.username?.charAt(0).toUpperCase() || 'U'}
-          </span>
-        ) : (
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            className="h-7 w-7"
-            fill="none"
-            viewBox="0 0 24 24"
-            stroke="currentColor"
-            strokeWidth={2}
+    <div className="min-h-screen bg-gradient-to-br from-blue-50 to-gray-100 flex flex-col lg:flex-row relative">
+      {/* Mobile menu overlay */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 bg-black/50 z-40 lg:hidden"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
+      {/* Profile icon - absolute top right corner (like Google) */}
+      <div className="absolute top-4 right-4 z-[100] hidden lg:block user-menu-container">
+        <div className="relative">
+          <button
+            onClick={() => setShowUserMenu(!showUserMenu)}
+            className="w-10 h-10 sm:w-12 sm:h-12 rounded-full bg-blue-600 text-white flex items-center justify-center hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition shadow-lg hover:shadow-xl cursor-pointer"
+            title="User Menu"
+            aria-label="User Menu"
           >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"
-            />
-          </svg>
-        )}
-      </button>
+            {user ? (
+              <span className="text-base sm:text-lg font-semibold">
+                {user.full_name?.charAt(0).toUpperCase() || user.username?.charAt(0).toUpperCase() || 'U'}
+              </span>
+            ) : (
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                className="h-6 w-6 sm:h-7 sm:w-7"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"
+                />
+              </svg>
+            )}
+          </button>
+
+          {/* Desktop Dropdown Menu */}
+          {showUserMenu && (
+            <div className="absolute right-0 mt-2 w-48 bg-white rounded-xl shadow-lg ring-1 ring-black ring-opacity-5 focus:outline-none overflow-hidden z-50 origin-top-right transition-all transform">
+              <div className="px-4 py-3 border-b border-gray-100 bg-gray-50">
+                <p className="text-sm font-medium text-gray-900 truncate">{user?.full_name || user?.username}</p>
+                <p className="text-xs text-gray-500 truncate">{user?.username}</p>
+              </div>
+              <div className="py-1">
+                <button
+                  onClick={() => {
+                    setShowUserMenu(false)
+                    setShowProfileModal(true)
+                  }}
+                  className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 hover:text-blue-600 flex items-center gap-2"
+                >
+                  <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                  </svg>
+                  Profile & Settings
+                </button>
+                <button
+                  onClick={handleLogout}
+                  disabled={logoutLoading}
+                  className="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-50 flex items-center gap-2"
+                >
+                  <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+                  </svg>
+                  {logoutLoading ? 'Logging out...' : 'Logout'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Mobile menu button */}
+      <div className="flex items-center justify-between lg:hidden px-4 py-4 user-menu-container">
+        <button
+          onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+          className="z-50 w-10 h-10 rounded-lg bg-white text-gray-700 flex items-center justify-center hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition shadow-lg"
+          aria-label="Toggle menu"
+        >
+          {mobileMenuOpen ? (
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              className="h-6 w-6"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={2}
+            >
+              <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          ) : (
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              className="h-6 w-6"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              strokeWidth={2}
+            >
+              <path strokeLinecap="round" strokeLinejoin="round" d="M4 6h16M4 12h16M4 18h16" />
+            </svg>
+          )}
+        </button>
+
+        <div className="relative">
+          <button
+            onClick={() => setShowUserMenu(!showUserMenu)}
+            className="w-10 h-10 rounded-full bg-blue-600 text-white flex items-center justify-center hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition shadow-lg"
+          >
+            {user ? (
+              <span className="text-sm font-semibold">
+                {user.full_name?.charAt(0).toUpperCase() || user.username?.charAt(0).toUpperCase() || 'U'}
+              </span>
+            ) : (
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                className="h-5 w-5"
+                fill="none"
+                viewBox="0 0 24 24"
+                stroke="currentColor"
+                strokeWidth={2}
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"
+                />
+              </svg>
+            )}
+          </button>
+
+          {/* Mobile Dropdown Menu */}
+          {showUserMenu && (
+            <div className="absolute right-0 mt-2 w-48 bg-white rounded-xl shadow-lg ring-1 ring-black ring-opacity-5 focus:outline-none overflow-hidden z-50 origin-top-right transition-all transform">
+              <div className="px-4 py-3 border-b border-gray-100 bg-gray-50">
+                <p className="text-sm font-medium text-gray-900 truncate">{user?.full_name || user?.username}</p>
+                <p className="text-xs text-gray-500 truncate">{user?.username}</p>
+              </div>
+              <div className="py-1">
+                <button
+                  onClick={() => {
+                    setShowUserMenu(false)
+                    setShowProfileModal(true)
+                  }}
+                  className="w-full text-left px-4 py-2 text-sm text-gray-700 hover:bg-gray-50 hover:text-blue-600 flex items-center gap-2"
+                >
+                  <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                  </svg>
+                  Profile & Settings
+                </button>
+                <button
+                  onClick={handleLogout}
+                  disabled={logoutLoading}
+                  className="w-full text-left px-4 py-2 text-sm text-red-600 hover:bg-red-50 flex items-center gap-2"
+                >
+                  <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1" />
+                  </svg>
+                  {logoutLoading ? 'Logging out...' : 'Logout'}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
 
       {/* Sidebar */}
-      <aside className="w-64 bg-white/80 backdrop-blur border-r border-gray-200 flex flex-col">
+      <aside
+        className={`fixed lg:static inset-y-0 left-0 z-40 w-64 bg-white/95 lg:bg-white/80 backdrop-blur border-r border-gray-200 flex flex-col transform transition-transform duration-300 ease-in-out ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
+        }`}
+      >
         <div className="px-6 py-6 border-b border-gray-200">
           <h1 className="text-2xl font-bold text-gray-900">Timelyx</h1>
           <p className="text-sm text-gray-500 mt-1">Time &amp; Attendance</p>
         </div>
         <nav className="flex-1 px-3 py-4 space-y-2">
           <button
-            onClick={() => setActiveView('dashboard')}
+            onClick={() => {
+              setActiveView('dashboard')
+              setMobileMenuOpen(false)
+            }}
             className={`w-full flex items-center px-3 py-2 rounded-lg font-medium ${
               activeView === 'dashboard'
                 ? 'bg-blue-50 text-blue-700'
@@ -743,7 +1063,10 @@ export default function DashboardPage() {
             Dashboard
           </button>
           <button
-            onClick={() => setActiveView('records')}
+            onClick={() => {
+              setActiveView('records')
+              setMobileMenuOpen(false)
+            }}
             className={`w-full flex items-center px-3 py-2 rounded-lg font-medium ${
               activeView === 'records'
                 ? 'bg-blue-50 text-blue-700'
@@ -753,7 +1076,10 @@ export default function DashboardPage() {
             Timesheet records
           </button>
           <button
-            onClick={() => setActiveView('timesheet')}
+            onClick={() => {
+              setActiveView('timesheet')
+              setMobileMenuOpen(false)
+            }}
             className={`w-full flex items-center px-3 py-2 rounded-lg font-medium ${
               activeView === 'timesheet'
                 ? 'bg-blue-50 text-blue-700'
@@ -777,23 +1103,23 @@ export default function DashboardPage() {
       </aside>
 
       {/* Main content */}
-      <main className="flex-1 px-6 py-10">
-        <div className="max-w-5xl mx-auto space-y-6">
+      <main className="flex-1 px-4 sm:px-6 py-6 sm:py-10 w-full lg:w-auto">
+        <div className="max-w-5xl mx-auto space-y-4 sm:space-y-6">
           {activeView === 'dashboard' && (
             <>
-              <header className="flex items-center justify-between">
+              <header className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                 <div>
-                  <h2 className="text-2xl font-bold text-gray-900">Welcome to Timelyx</h2>
-                  <p className="text-gray-500">
+                  <h2 className="text-xl sm:text-2xl font-bold text-gray-900">Welcome to Timelyx</h2>
+                  <p className="text-sm sm:text-base text-gray-500">
                     Track your shift, breaks, and total hours in real time.
                   </p>
                 </div>
-                <div className="text-right">
+                <div className="text-left sm:text-right">
                   <p className="text-xs uppercase tracking-wide text-gray-500">
                     Today&apos;s Login Time
                   </p>
                   {loginTime && (
-                    <p className="text-lg font-semibold text-blue-600">
+                    <p className="text-base sm:text-lg font-semibold text-blue-600">
                       {formatTime(loginTime)}
                     </p>
                   )}
@@ -802,7 +1128,7 @@ export default function DashboardPage() {
 
               <section className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                 {/* Shift status & controls */}
-                <div className="lg:col-span-2 bg-white rounded-xl shadow-sm border border-gray-200 p-6">
+                <div className="lg:col-span-2 bg-white rounded-xl shadow-sm border border-gray-200 p-4 sm:p-6">
                   <div className="flex items-center justify-between mb-4">
                     <div>
                       <h3 className="text-lg font-semibold text-gray-900">Current Shift</h3>
@@ -940,7 +1266,7 @@ export default function DashboardPage() {
                 </div>
 
                 {/* Summary card */}
-                <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 flex flex-col justify-between">
+                <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 sm:p-6 flex flex-col justify-between">
                   <div>
                     <h3 className="text-lg font-semibold text-gray-900 mb-2">
                       Today&apos;s Summary
@@ -1015,10 +1341,10 @@ export default function DashboardPage() {
 
           {activeView === 'timesheet' && (
             <>
-              <header className="flex items-center justify-between">
+              <header className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                 <div>
-                  <h2 className="text-2xl font-bold text-gray-900">Reports</h2>
-                  <p className="text-gray-500">
+                  <h2 className="text-xl sm:text-2xl font-bold text-gray-900">Reports</h2>
+                  <p className="text-sm sm:text-base text-gray-500">
                     Preview and export your current bi-weekly timesheet as an Excel-friendly file.
                   </p>
                 </div>
@@ -1121,10 +1447,10 @@ export default function DashboardPage() {
 
           {activeView === 'records' && (
             <>
-              <header className="flex items-center justify-between">
+              <header className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                 <div>
-                  <h2 className="text-2xl font-bold text-gray-900">Timesheet records</h2>
-                  <p className="text-gray-500">
+                  <h2 className="text-xl sm:text-2xl font-bold text-gray-900">Timesheet records</h2>
+                  <p className="text-sm sm:text-base text-gray-500">
                     Backfill previous days by editing your hours directly in the bi-weekly
                     calendar table.
                   </p>
@@ -1145,12 +1471,11 @@ export default function DashboardPage() {
                 </div>
               </header>
 
-              <section className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 space-y-4">
+              <section className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 sm:p-6 space-y-4">
                 <h3 className="text-lg font-semibold text-gray-900">Bi-weekly view</h3>
                 <p className="text-xs text-gray-500">
                   Each row is a calendar day in the current 2‑week period. Total hours are
-                  calculated as clock‑out − clock‑in − break minutes. These records are
-                  stored in your browser for now.
+                  calculated as clock‑out − clock‑in − break minutes. Click "Save" to save your entries to the database.
                 </p>
 
                 <div className="overflow-x-auto">
@@ -1169,6 +1494,9 @@ export default function DashboardPage() {
                         </th>
                         <th className="px-3 py-2 font-medium text-gray-600">
                           Total worked
+                        </th>
+                        <th className="px-3 py-2 font-medium text-gray-600 text-right">
+                          Actions
                         </th>
                       </tr>
                     </thead>
@@ -1618,6 +1946,28 @@ export default function DashboardPage() {
                                   {entry.totalMinutes > 0
                                     ? formatMinutesAsHours(entry.totalMinutes)
                                     : '—'}
+                                </td>
+                                <td className="px-3 py-2 align-middle text-right">
+                                  <button
+                                    onClick={() => saveManualEntryToDatabase(entry)}
+                                    disabled={savingEntries[isoDate] || !entry.clockIn || !entry.clockOut || !(user?.can_edit_time ?? true)}
+                                    className={`px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+                                      savingEntries[isoDate]
+                                        ? 'bg-gray-300 text-gray-500 cursor-not-allowed'
+                                        : entry.clockIn && entry.clockOut
+                                        ? 'bg-blue-600 text-white hover:bg-blue-700'
+                                        : 'bg-gray-200 text-gray-400 cursor-not-allowed'
+                                    }`}
+                                    title={
+                                      !(user?.can_edit_time ?? true)
+                                        ? 'You do not have permission to edit time records'
+                                        : !entry.clockIn || !entry.clockOut
+                                        ? 'Please fill in clock in and clock out times'
+                                        : 'Save this entry to the database'
+                                    }
+                                  >
+                                    {savingEntries[isoDate] ? 'Saving...' : 'Save'}
+                                  </button>
                                 </td>
                               </tr>
                             )

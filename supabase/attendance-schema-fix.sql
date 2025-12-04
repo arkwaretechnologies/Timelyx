@@ -36,3 +36,4 @@ CREATE POLICY "Allow all attendance operations" ON attendance
 
 
 
+
